@@ -10,6 +10,7 @@ copier: it copies the shipped entry.png to the output directory and
 verifies the copy (PNG signature, IHDR dimensions, byte-for-byte
 hash). Both harness runs write identical bytes.
 """
+import binascii
 import hashlib
 import os
 import shutil
@@ -17,6 +18,7 @@ import struct
 from pathlib import Path
 
 EXPECTED_SIZE = (1024, 1024)
+MAX_BYTES = 1_048_576  # gate cap: at most 1 MiB
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
@@ -24,9 +26,31 @@ def verify(path):
     data = Path(path).read_bytes()
     if data[:8] != PNG_SIGNATURE:
         raise SystemExit("bad PNG signature")
+    if len(data) > MAX_BYTES:
+        raise SystemExit(f"entry.png is {len(data)} bytes, over the 1 MiB cap")
     width, height = struct.unpack(">II", data[16:24])
     if (width, height) != EXPECTED_SIZE:
         raise SystemExit(f"unexpected dimensions {width}x{height}")
+    # Walk every chunk to IEND, checking each CRC, so a truncated or
+    # corrupt file fails here instead of at the sealed gate scorer,
+    # which requires a whole PNG.
+    pos = len(PNG_SIGNATURE)
+    seen_iend = False
+    while pos + 8 <= len(data):
+        (length,) = struct.unpack(">I", data[pos : pos + 4])
+        kind = data[pos + 4 : pos + 8]
+        end = pos + 8 + length
+        if end + 4 > len(data):
+            raise SystemExit(f"truncated {kind!r} chunk")
+        (crc,) = struct.unpack(">I", data[end : end + 4])
+        if binascii.crc32(data[pos + 4 : end]) & 0xFFFFFFFF != crc:
+            raise SystemExit(f"bad CRC in {kind!r} chunk")
+        pos = end + 4
+        if kind == b"IEND":
+            seen_iend = True
+            break
+    if not seen_iend or pos != len(data):
+        raise SystemExit("PNG does not end cleanly at IEND")
     return hashlib.sha256(data).hexdigest()
 
 
